@@ -1,11 +1,17 @@
 use std::collections::VecDeque;
 
+
+/// The History object allows the user to call back previously ran commands
+/// by using the up and down arrows when the prompt is focused
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct History {
 	// Note: old entries in front, new ones at the back.
 	entries: VecDeque<String>,
 	max_size: usize,
 	current_position: Option<usize>,
 }
+/// Setting the default value for the `max_size` field value
+/// if the user omits the size.
 impl Default for History {
 	fn default() -> Self {
 		Self {
@@ -215,3 +221,4 @@ fn test_history_export() {
 	assert_eq!(Some("a"), history.search_next(""));
 	assert_eq!(Some("a"), history.search_next(""));
 }
+
