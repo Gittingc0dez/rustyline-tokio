@@ -1,5 +1,5 @@
-//! The `rustyline-async` library lets you read user input from the terminal
-//! line by line while concurrently writing lines to the same terminal.
+//! The `rustyline-tokio` library is a fork of rustyline-async, complete with
+//! updated crate dependencies, and imports replaced with modern alternatives.
 //!
 //! Usage
 //! =====
@@ -44,21 +44,17 @@
 
 use std::{
 	collections::VecDeque,
-	io::{self, stdout, Stdout, Write},
-	ops::DerefMut,
+	io::{stdout, BufWriter, Error, Stdout, Write},
 	pin::Pin,
-	task::{Context, Poll},
+	task::{ready, Context, Poll},
 };
 
-use crossterm::{
-	event::EventStream,
-	terminal::{self, disable_raw_mode, Clear},
-	QueueableCommand,
-};
-use futures_util::{pin_mut, ready, select, AsyncWrite, FutureExt, StreamExt};
-use thingbuf::mpsc::{errors::TrySendError, Receiver, Sender};
+use crossterm::{event::EventStream, terminal::{self, disable_raw_mode, Clear}, QueueableCommand};
+use tokio_stream::StreamExt;
+use tokio::{io::AsyncWrite, sync::mpsc::{self, Receiver, error::TrySendError}};
+use tokio_util::sync::PollSender;
+use bytes::BytesMut;
 use thiserror::Error;
-
 mod history;
 mod line;
 use history::History;
@@ -70,8 +66,7 @@ use line::LineState;
 pub enum ReadlineError {
 	/// An internal I/O error occurred
 	#[error(transparent)]
-	IO(#[from] io::Error),
-
+	IO(#[from] Error),
 	/// `readline()` was called after the [`SharedWriter`] was dropped and
 	/// everything written to the `SharedWriter` was already output
 	#[error("line writers closed")]
@@ -99,80 +94,96 @@ pub enum ReadlineEvent {
 /// Data written to a `SharedWriter` is only output when a line feed (`'\n'`)
 /// has been written and either [`Readline::readline()`] or
 /// [`Readline::flush()`] is executing on the associated `Readline` instance.
+
 #[pin_project::pin_project]
 pub struct SharedWriter {
-	#[pin]
-	buffer: Vec<u8>,
-	sender: Sender<Vec<u8>>,
+    #[pin]
+    buffer: BytesMut,
+    sender: PollSender<BytesMut>,
 }
+
 impl Clone for SharedWriter {
-	fn clone(&self) -> Self {
-		Self {
-			buffer: Vec::new(),
-			sender: self.sender.clone(),
-		}
-	}
+    fn clone(&self) -> Self {
+        Self {
+            buffer: BytesMut::clone(&self.buffer),
+            sender: self.sender.clone(),
+        }
+    }
 }
+
 impl AsyncWrite for SharedWriter {
-	fn poll_write(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &[u8],
-	) -> Poll<io::Result<usize>> {
-		let mut this = self.project();
-		this.buffer.extend_from_slice(buf);
-		if this.buffer.ends_with(b"\n") {
-			let fut = this.sender.send_ref();
-			pin_mut!(fut);
-			let mut send_buf = ready!(fut.poll_unpin(cx)).map_err(|_| {
-				io::Error::new(io::ErrorKind::Other, "thingbuf receiver has closed")
-			})?;
-			// Swap buffers
-			std::mem::swap(send_buf.deref_mut(), &mut this.buffer);
-			this.buffer.clear();
-			Poll::Ready(Ok(buf.len()))
-		} else {
-			Poll::Ready(Ok(buf.len()))
-		}
-	}
-	fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		let mut this = self.project();
-		let fut = this.sender.send_ref();
-		pin_mut!(fut);
-		let mut send_buf = ready!(fut.poll_unpin(cx))
-			.map_err(|_| io::Error::new(io::ErrorKind::Other, "thingbuf receiver has closed"))?;
-		// Swap buffers
-		std::mem::swap(send_buf.deref_mut(), &mut this.buffer);
-		this.buffer.clear();
-		Poll::Ready(Ok(()))
-	}
-	fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Poll::Ready(Ok(()))
-	}
+
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8])
+                  -> Poll<std::io::Result<usize>>
+    {
+        let mut this = self.project();
+        this.buffer.extend_from_slice(buf);
+        if !this.buffer.ends_with(b"\n") {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        ready!(this.sender.poll_reserve(cx))
+            .map_err(|_| Error::other("receiver closed"))?;
+        let payload = std::mem::take(&mut *this.buffer);
+        this.sender.send_item(payload)
+            .map_err(|_| Error::other("receiver closed"))?;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>)
+                  -> Poll<std::io::Result<()>>
+    {
+        let mut this = self.project();
+        if this.buffer.is_empty() { return Poll::Ready(Ok(())); }
+        ready!(this.sender.poll_reserve(cx))
+            .map_err(|_| Error::other("receiver closed"))?;
+        let payload = std::mem::take(&mut *this.buffer);
+        this.sender.send_item(payload)
+            .map_err(|_| Error::other("receiver closed"))?;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>)
+                     -> Poll<std::io::Result<()>>
+    { Poll::Ready(Ok(())) }
 }
-impl io::Write for SharedWriter {
-	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-		self.buffer.extend_from_slice(buf);
-		if self.buffer.ends_with(b"\n") {
-			match self.sender.try_send_ref() {
-				Ok(mut send_buf) => {
-					std::mem::swap(send_buf.deref_mut(), &mut self.buffer);
-					self.buffer.clear();
-				}
-				Err(TrySendError::Full(_)) => return Err(io::ErrorKind::WouldBlock.into()),
-				_ => {
-					return Err(io::Error::new(
-						io::ErrorKind::Other,
-						"thingbuf receiver has closed",
-					));
-				}
-			}
-		}
-		Ok(buf.len())
-	}
-	fn flush(&mut self) -> io::Result<()> {
-		Ok(())
-	}
+
+impl Write for SharedWriter {
+    // Sync entry point used by `writeln!` and `log` sinks. Buffers until a line
+    // feed, then hands the whole line to the channel without blocking the caller.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        if self.buffer.ends_with(b"\n") {
+            self.try_flush_buffer()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        self.try_flush_buffer()
+    }
+}
+
+impl SharedWriter {
+    // Send the buffered line over the channel without awaiting. On a full channel
+    // the payload is kept in `buffer` so no output is lost; it retries on the next
+    // write or flush.
+    fn try_flush_buffer(&mut self) -> std::io::Result<()> {
+        let payload = std::mem::take(&mut self.buffer);
+        let Some(sender) = self.sender.get_ref() else {
+            return Err(Error::other("receiver closed"));
+        };
+        match sender.try_send(payload) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(payload)) => {
+                self.buffer = payload;
+                Ok(())
+            }
+            Err(TrySendError::Closed(_)) => Err(Error::other("receiver closed")),
+        }
+    }
 }
 
 /// Structure for reading lines of input from a terminal while lines are output
@@ -185,42 +196,38 @@ impl io::Write for SharedWriter {
 /// instances.  Lines written to an associated `SharedWriter` are output while
 /// retrieving input with `readline()` or by calling
 /// [`flush()`][Readline::flush].
+#[derive(Debug)]
 pub struct Readline {
-	raw_term: Stdout,
+	raw_term: BufWriter<Stdout>, // Buffered handle to the terminal we render to
 	event_stream: EventStream, // Stream of events
-	line_receiver: Receiver<Vec<u8>>,
+	line_receiver: Receiver<BytesMut>,
 	line: LineState, // Current line
 }
 
 impl Readline {
 	/// Create a new `Readline` instance with an associated
 	/// [`SharedWriter`]
-	pub fn new(prompt: String) -> Result<(Self, SharedWriter), ReadlineError> {
-		let (sender, line_receiver) = thingbuf::mpsc::channel(500);
-		terminal::enable_raw_mode()?;
-
-		let line = LineState::new(prompt, terminal::size()?);
-
-		let mut readline = Readline {
-			raw_term: stdout(),
-			event_stream: EventStream::new(),
-			line_receiver,
-			line,
-		};
-		readline.line.render(&mut readline.raw_term)?;
-		readline.raw_term.queue(terminal::EnableLineWrap)?;
-		readline.raw_term.flush()?;
-		Ok((
-			readline,
-			SharedWriter {
-				sender,
-				buffer: Vec::new(),
-			},
-		))
-	}
+    pub fn new(prompt: String) -> Result<(Self, SharedWriter), ReadlineError> {
+        let (sender, line_receiver) = mpsc::channel(500);
+        terminal::enable_raw_mode()?;
+        let line = LineState::new(prompt, terminal::size()?);
+        let mut readline = Readline {
+            raw_term: BufWriter::new(stdout()),
+            event_stream: EventStream::new(),
+            line_receiver,
+            line,
+        };
+        readline.line.render(&mut readline.raw_term)?;
+        readline.raw_term.queue(terminal::EnableLineWrap)?;
+        readline.raw_term.flush()?;
+        Ok((readline, SharedWriter {
+            sender: PollSender::new(sender),
+            buffer: BytesMut::new(),
+        }))
+    }
 
 	/// Change the prompt
-	pub fn update_prompt(&mut self, prompt: &str) -> Result<(), ReadlineError> {
+	pub async fn update_prompt(&mut self, prompt: &str) -> Result<(), ReadlineError> {
 		self.line.update_prompt(prompt, &mut self.raw_term)?;
 		Ok(())
 	}
@@ -255,46 +262,45 @@ impl Readline {
 		self.line.should_print_line_on_control_c = control_c;
 	}
 
-	/// Flush all writers to terminal and erase the prompt string
-	pub fn flush(&mut self) -> Result<(), ReadlineError> {
-		while let Ok(buf) = self.line_receiver.try_recv_ref() {
-			self.line.print_data(&buf, &mut self.raw_term)?;
-		}
-		self.line.clear(&mut self.raw_term)?;
-		self.raw_term.flush()?;
-		Ok(())
-	}
+	/// Flush all buffered writer output to the terminal and erase the prompt string.
+    pub fn flush(&mut self) -> Result<(), ReadlineError> {
+        while let Ok(buf) = self.line_receiver.try_recv() {
+            self.line.print_data(&buf, &mut self.raw_term)?;
+        }
+        self.line.clear(&mut self.raw_term)?;
+        self.raw_term.flush()?;
+        Ok(())
+    }
 
-	/// Polling function for readline, manages all input and output.
-	/// Returns either an Readline Event or an Error
-	pub async fn readline(&mut self) -> Result<ReadlineEvent, ReadlineError> {
-		loop {
-			select! {
-				event = self.event_stream.next().fuse() => match event {
-					Some(Ok(event)) => {
-						match self.line.handle_event(event, &mut self.raw_term) {
-							Ok(Some(event)) => {
-								self.raw_term.flush()?;
-								return Result::<_, ReadlineError>::Ok(event)
-							},
-							Err(e) => return Err(e),
-							Ok(None) => self.raw_term.flush()?,
-						}
-					}
-					Some(Err(e)) => return Err(e.into()),
-					None => {},
-				},
-				result = self.line_receiver.recv_ref().fuse() => match result {
-					Some(buf) => {
-						self.line.print_data(&buf, &mut self.raw_term)?;
-						self.raw_term.flush()?;
-					},
-					None => return Err(ReadlineError::Closed),
-				},
-			}
-		}
-	}
-
+    /// Polling function for readline, manages all input and output.
+    /// Now leverages 
+    pub async fn readline(&mut self) -> Result<ReadlineEvent, ReadlineError> {
+        loop {
+            tokio::select! {
+                  event = self.event_stream.next() => match event {
+                      Some(Ok(event)) => {
+                          match self.line.handle_event(event, &mut self.raw_term) {
+                              Ok(Some(ev)) => {
+                                  self.raw_term.flush()?;
+                                  return Ok(ev);
+                              }
+                              Ok(None) => self.raw_term.flush()?,
+                              Err(e) => return Err(e),
+                          }
+                      }
+                      Some(Err(e)) => return Err(e.into()),
+                      None => {}
+                  },
+                  buf = self.line_receiver.recv() => match buf {
+                      Some(buf) => {
+                          self.line.print_data(&buf, &mut self.raw_term)?;
+                          self.raw_term.flush()?;
+                      }
+                      None => return Err(ReadlineError::Closed),
+                  },
+              }
+        }
+    }
 	/// Add a line to the input history
 	pub fn add_history_entry(&mut self, entry: String) -> Option<()> {
 		self.line.history.add_entry(entry);
