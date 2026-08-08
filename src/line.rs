@@ -1,18 +1,16 @@
 use std::io::{self, Write};
-
 use crossterm::{
 	cursor,
 	event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
 	terminal::{Clear, ClearType::*},
 	QueueableCommand,
 };
-
 use ansi_width::ansi_width;
 use unicode_segmentation::UnicodeSegmentation;
-
 use crate::{History, ReadlineError, ReadlineEvent};
 
-#[derive(Default)]
+/// Updated LineState object.
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LineState {
 	// Unicode Line
 	line: String,
@@ -20,6 +18,11 @@ pub struct LineState {
 	line_cursor_grapheme: usize,
 	// Column of grapheme in line
 	current_column: u16,
+
+	// Byte offset of every grapheme start in `line`, plus a trailing sentinel equal
+	// to `line.len()`. Rebuilt on each edit so cursor navigation is O(1) index math
+	// instead of re-walking the whole line per keystroke.
+	grapheme_offsets: Vec<usize>,
 
 	cluster_buffer: String, // buffer for holding partial grapheme clusters as they come in
 
@@ -39,7 +42,7 @@ pub struct LineState {
 impl LineState {
 	pub fn new(prompt: String, term_size: (u16, u16)) -> Self {
 		let prompt_len = ansi_width(&prompt) as u16;
-		Self {
+		let mut state = Self {
 			prompt,
 			prompt_len,
 			last_line_completed: true,
@@ -49,9 +52,27 @@ impl LineState {
 			should_print_line_on_control_c: true,
 
 			..Default::default()
-		}
+		};
+		// Establish the sentinel-terminated offset table for the (empty) line.
+		state.refresh_grapheme_offsets();
+		state
 	}
-	fn line_height(&self, pos: u16) -> u16 {
+
+	/// Rebuild the grapheme-boundary offset table after any mutation of `line`.
+	fn refresh_grapheme_offsets(&mut self) {
+		self.grapheme_offsets.clear();
+		self.grapheme_offsets
+			.extend(self.line.grapheme_indices(true).map(|(byte, _)| byte));
+		// Trailing sentinel lets us slice the final grapheme as offsets[i]..offsets[i+1].
+		self.grapheme_offsets.push(self.line.len());
+	}
+
+	/// Number of graphemes currently in `line`.
+	fn grapheme_count(&self) -> usize {
+		self.grapheme_offsets.len() - 1
+	}
+
+    fn line_height(&self, pos: u16) -> u16 {
 		pos / self.term_size.0 // Gets the number of lines wrapped
 	}
 	/// Move from a position on the line to the start
@@ -78,7 +99,7 @@ impl LineState {
 	/// Move cursor by one unicode grapheme either left (negative) or right (positive)
 	fn move_cursor(&mut self, change: isize) -> io::Result<()> {
 		if change > 0 {
-			let count = self.line.graphemes(true).count();
+			let count = self.grapheme_count();
 			self.line_cursor_grapheme =
 				usize::min(self.line_cursor_grapheme + change as usize, count);
 		} else {
@@ -91,30 +112,35 @@ impl LineState {
 
 		Ok(())
 	}
-	fn current_grapheme(&self) -> Option<(usize, &str)> {
-		self.line
-			.grapheme_indices(true)
-			.take(self.line_cursor_grapheme)
-			.last()
+
+    fn current_grapheme(&self) -> Option<(usize, &str)> {
+		// Grapheme immediately left of the cursor (index cursor - 1).
+		let index = self.line_cursor_grapheme.checked_sub(1)?;
+		let start = self.grapheme_offsets[index];
+		let end = self.grapheme_offsets[index + 1];
+		Some((start, &self.line[start..end]))
 	}
-	fn next_grapheme(&self) -> Option<(usize, &str)> {
-		let total = self.line.grapheme_indices(true).count();
-		if self.line_cursor_grapheme == total {
+
+    fn next_grapheme(&self) -> Option<(usize, &str)> {
+		// Grapheme at the cursor (index cursor); None when the cursor is at the end.
+		let index = self.line_cursor_grapheme;
+		if index >= self.grapheme_count() {
 			return None;
 		}
-		self.line
-			.grapheme_indices(true)
-			.take(self.line_cursor_grapheme + 1)
-			.last()
+		let start = self.grapheme_offsets[index];
+		let end = self.grapheme_offsets[index + 1];
+		Some((start, &self.line[start..end]))
 	}
-	fn reset_cursor(&self, term: &mut impl Write) -> io::Result<()> {
+
+    fn reset_cursor(&self, term: &mut impl Write) -> io::Result<()> {
 		self.move_to_beginning(term, self.current_column)
 	}
-	fn set_cursor(&self, term: &mut impl Write) -> io::Result<()> {
+
+    fn set_cursor(&self, term: &mut impl Write) -> io::Result<()> {
 		self.move_from_beginning(term, self.current_column)
 	}
 	/// Clear current line
-	pub fn clear(&self, term: &mut impl Write) -> io::Result<()> {
+    pub fn clear(&self, term: &mut impl Write) -> io::Result<()> {
 		self.move_to_beginning(term, self.current_column)?;
 		term.queue(Clear(FromCursorDown))?;
 		Ok(())
@@ -133,7 +159,8 @@ impl LineState {
 		self.render(term)?;
 		Ok(())
 	}
-	pub fn print_data(&mut self, data: &[u8], term: &mut impl Write) -> Result<(), ReadlineError> {
+
+    pub fn print_data(&mut self, data: &[u8], term: &mut impl Write) -> Result<(), ReadlineError> {
 		self.clear(term)?;
 
 		// If last written data was not newline, restore the cursor
@@ -170,11 +197,13 @@ impl LineState {
 		self.render(term)?;
 		Ok(())
 	}
-	pub fn print(&mut self, string: &str, term: &mut impl Write) -> Result<(), ReadlineError> {
+
+    pub fn print(&mut self, string: &str, term: &mut impl Write) -> Result<(), ReadlineError> {
 		self.print_data(string.as_bytes(), term)?;
 		Ok(())
 	}
-	pub fn update_prompt(
+
+    pub fn update_prompt(
 		&mut self,
 		prompt: &str,
 		term: &mut impl Write,
@@ -189,7 +218,8 @@ impl LineState {
 		term.flush()?;
 		Ok(())
 	}
-	pub fn handle_event(
+
+    pub fn handle_event(
 		&mut self,
 		event: Event,
 		term: &mut impl Write,
@@ -215,6 +245,7 @@ impl LineState {
 					}
 
 					self.line.clear();
+					self.refresh_grapheme_offsets();
 					self.move_cursor(-10000)?;
 					self.clear_and_render(term)?;
 					return Ok(Some(ReadlineEvent::Interrupted));
@@ -229,13 +260,14 @@ impl LineState {
 					if let Some((pos, str)) = self.current_grapheme() {
 						let pos = pos + str.len();
 						self.line.drain(0..pos);
+						self.refresh_grapheme_offsets();
 						self.move_cursor(-100000)?;
 						self.clear_and_render(term)?;
 					}
 				}
 				// Clear last word
 				KeyCode::Char('w') => {
-					let count = self.line.graphemes(true).count();
+					let count = self.grapheme_count();
 					let skip_count = count - self.line_cursor_grapheme;
 					let start = self
 						.line
@@ -257,6 +289,7 @@ impl LineState {
 					} else {
 						self.line.drain(start..);
 					}
+					self.refresh_grapheme_offsets();
 					self.clear_and_render(term)?;
 				}
 				// Move to beginning
@@ -276,7 +309,7 @@ impl LineState {
 				// Move cursor left to previous word
 				KeyCode::Left => {
 					self.reset_cursor(term)?;
-					let count = self.line.graphemes(true).count();
+					let count = self.grapheme_count();
 					let skip_count = count - self.line_cursor_grapheme;
 					if let Some((pos, _)) = self
 						.line
@@ -330,6 +363,7 @@ impl LineState {
 
 					// Take line
 					let line = std::mem::take(&mut self.line);
+					self.refresh_grapheme_offsets();
 
 					// Render new line from beginning
 					self.move_cursor(-100000)?;
@@ -346,6 +380,7 @@ impl LineState {
 
 						let len = pos + str.len();
 						self.line.replace_range(pos..len, "");
+						self.refresh_grapheme_offsets();
 						self.move_cursor(-1)?;
 
 						self.render(term)?;
@@ -357,6 +392,7 @@ impl LineState {
 
 						let len = pos + str.len();
 						self.line.replace_range(pos..len, "");
+						self.refresh_grapheme_offsets();
 
 						self.render(term)?;
 					}
@@ -386,6 +422,7 @@ impl LineState {
 					if let Some(line) = self.history.search_next(&self.line) {
 						self.line.clear();
 						self.line += line;
+						self.refresh_grapheme_offsets();
 						self.clear(term)?;
 						self.move_cursor(100000)?;
 						self.render(term)?;
@@ -396,6 +433,7 @@ impl LineState {
 					if let Some(line) = self.history.search_previous(&self.line) {
 						self.line.clear();
 						self.line += line;
+						self.refresh_grapheme_offsets();
 						self.clear(term)?;
 						self.move_cursor(100000)?;
 						self.render(term)?;
@@ -412,16 +450,16 @@ impl LineState {
 					let pos = g_pos + g_str.len();
 
 					self.line.insert(pos, c);
+					self.refresh_grapheme_offsets();
 
 					if prev_len != new_len {
 						self.move_cursor(1)?;
-						if prev_len > 0 {
-							if let Some((pos, str)) =
+						if prev_len > 0
+							&& let Some((pos, str)) =
 								self.cluster_buffer.grapheme_indices(true).next()
-							{
-								let len = str.len();
-								self.cluster_buffer.replace_range(pos..len, "");
-							}
+						{
+							let len = str.len();
+							self.cluster_buffer.replace_range(pos..len, "");
 						}
 					}
 					self.render(term)?;
@@ -435,5 +473,25 @@ impl LineState {
 			_ => {}
 		}
 		Ok(None)
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn grapheme_offsets_stay_consistent() {
+	let mut state = LineState::new(String::new(), (80, 24));
+	// Cover ASCII, combining marks, multi-codepoint emoji, flag clusters, and empty.
+	for sample in ["abc", "h\u{00e9}llo", "a\u{1f600}b", "\u{1f1fa}\u{1f1f8}x", ""] {
+		state.line = sample.to_string();
+		state.refresh_grapheme_offsets();
+
+		let expected: Vec<usize> = sample
+			.grapheme_indices(true)
+			.map(|(byte, _)| byte)
+			.chain(std::iter::once(sample.len()))
+			.collect();
+
+		assert_eq!(state.grapheme_offsets, expected, "offsets mismatch for {sample:?}");
+		assert_eq!(state.grapheme_count(), sample.graphemes(true).count());
 	}
 }
