@@ -1,28 +1,33 @@
 [package]
-name = "rustyline-async"
-version = "0.4.9"
-license = "Unlicense"
-description = "A minimal readline with multiline and async support."
-documentation = "https://docs.rs/rustyline-async"
-repository = "https://github.com/zyansheep/rustyline-async"
+name = "rustyline-tokio"
+version = "0.5.0-alpha.1"
+license = "MIT OR Apache-2.0"
+description = "An async-native readline implementation with completion, hints, highlighting, validation, and concurrent stdout — built on tokio + crossterm."
+documentation = "https://docs.rs/tokio-readline"
+repository = "https://github.com/<USER>/tokio-readline"
 readme = "README.md"
-edition = "2021"
+edition = "2024"
+rust-version = "1.97.1"
+keywords = ["readline", "async", "tokio", "terminal", "tui"]
+categories = ["asynchronous", "command-line-interface"]
 
 [dependencies]
 crossterm = { version = "0.29", features = ["event-stream"] }
-futures-util = { version = "0.3", features = ["io"] }
 pin-project = "1.1"
-thingbuf = "0.1"
-thiserror = "2.0.18"
-unicode-segmentation = "1.12"
+thiserror = "2.0.20"
+unicode-segmentation = "1.13"
 ansi-width = "0.1.0"
+tokio-util = { version = "0.7.19", features = ["codec", "io-util", "rt"] }
+tokio = { version = "1.53.1", features = ["full", "sync", "test-util", "io-util"] }
+tokio-stream = { version = "0.1.19", features = ["io-util"] }
+bytes = { version = "1.12.1", features = ["serde"] }
 
 [dev-dependencies]
-async-std = { version = "1.13.2", features = ["unstable", "attributes"] }
-tokio = { version = "1", features = ["full"] }
-log = "0.4.29"
+tokio = { version = "1.53.1", features = ["full", "sync", "io-util"] }
+log = "0.4.33"
 simplelog = "0.12.2"
 
 [features]
 default = ["emacs"]
 emacs = []
+
