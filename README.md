@@ -9,7 +9,9 @@ Inspired by [`rustyline`](https://crates.io/crates/rustyline),
 [`async-readline`](https://crates.io/crates/async-readline), &
 `termion-async-input`. Built using
 [`crossterm`](https://crates.io/crates/crossterm).
-
+[`tokio`](https://crates.io/crates/tokio)
+[`tokio-stream`](https://crates.io/crates/tokio-stream)
+[`tokio-util`](https://crates.io/crates/tokio-util).
 ## Features
 
  * Works on all platforms supported by `crossterm`.
