@@ -1,0 +1,38 @@
+[package]
+name = "rustyline-tokio"
+version = "0.5.0-alpha.1"
+license = "MIT OR Apache-2.0"
+description = "An async-native readline implementation with completion, hints, highlighting, validation, and concurrent stdout — built on tokio + crossterm."
+documentation = "https://docs.rs/rustyline-tokio"
+repository = "https://github.com/Gittingc0dez/rustyline-tokio"
+readme = "README.md"
+edition = "2024"
+rust-version = "1.97.1"
+keywords = ["readline", "async", "tokio", "terminal", "tui"]
+categories = ["asynchronous", "command-line-interface"]
+
+[dependencies]
+crossterm = { version = "0.29", features = ["event-stream"] }
+pin-project = "1.1"
+thiserror = "2.0.20"
+unicode-segmentation = "1.13"
+ansi-width = "0.1.0"
+# `sync` for `PollSender`; nothing else in tokio-util is used.
+tokio-util = { version = "0.7.19", default-features = false }
+# `sync` for the mpsc channel, `macros` for `select!` in `readline()`. A library
+# should never pull "full" — that forces the whole runtime on every downstream user.
+tokio = { version = "1.53.1", default-features = false, features = ["sync", "macros"] }
+# Only `StreamExt::next` is used, to drive crossterm's `EventStream`.
+tokio-stream = { version = "0.1.19", default-features = false }
+bytes = "1.12.1"
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["full"] }
+# Examples drive an `IntervalStream`; the library itself needs neither.
+tokio-stream = { version = "0.1.19", features = ["time"] }
+log = "0.4.34"
+simplelog = "0.12.2"
+
+[features]
+default = ["emacs"]
+emacs = []
